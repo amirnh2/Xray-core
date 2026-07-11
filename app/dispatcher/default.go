@@ -21,6 +21,7 @@ import (
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
@@ -431,6 +432,41 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
+// pixelatedPrefix marks a country selector embedded in a connection path, e.g.
+// ".../pixelated-de/..." selects an outbound whose tag contains "de".
+const pixelatedPrefix = "pixelated-"
+
+// extractPixelatedCountry returns the country token that follows pixelatedPrefix in s,
+// up to the next "/" (or end of string), or "" if the prefix is absent.
+func extractPixelatedCountry(s string) string {
+	if !strings.Contains(s, pixelatedPrefix) {
+		return ""
+	}
+	start := strings.Index(s, pixelatedPrefix) + len(pixelatedPrefix)
+	end := strings.Index(s[start:], "/")
+	if end == -1 {
+		return s[start:]
+	}
+	return s[start : start+end]
+}
+
+// connPathFromContext reads the inbound connection's request path, if the transport
+// exposes one (currently WebSocket via connection.ConnPath()).
+func connPathFromContext(ctx context.Context) string {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.Conn == nil {
+		return ""
+	}
+	if cp, ok := stat.TryUnwrapStatsConn(inbound.Conn).(interface{ ConnPath() string }); ok {
+		return cp.ConnPath()
+	}
+	return ""
+}
+
+type outboundSelectorByNameAndUUID interface {
+	SelectOutboundByNameFilterAndUUID(outboundName string, uuid string) (outbound.Handler, error)
+}
+
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
@@ -440,7 +476,25 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	routingLink := routing_session.AsRoutingContext(ctx)
 	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
-	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
+	// Path-based country detour: if the inbound connection's path carries a
+	// "pixelated-<country>" selector, route to a country-matching outbound, sticky
+	// per user. Takes precedence over forced tags and routing rules.
+	if country := extractPixelatedCountry(connPathFromContext(ctx)); country != "" {
+		userUUID := "default"
+		if am := log.AccessMessageFromContext(ctx); am != nil {
+			userUUID = strings.Split(am.Email, "@")[0]
+		}
+		if selector, ok := d.ohm.(outboundSelectorByNameAndUUID); ok {
+			if h, err := selector.SelectOutboundByNameFilterAndUUID(country, userUUID); err == nil {
+				handler = h
+			} else {
+				errors.LogInfoInner(ctx, err, "pixelated detour [", country, "] failed for [", destination, "]")
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+		}
+	} else if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
 			isPickRoute = 1

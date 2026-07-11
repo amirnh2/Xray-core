@@ -44,7 +44,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		writer.WriteHeader(http.StatusNotFound)
 		return
 	}
-	if request.URL.Path != h.path {
+	// Substring (not exact) match so a request path may carry extra segments such as
+	// a "pixelated-<country>" selector that is later read via connection.ConnPath().
+	trimmedPath := strings.TrimPrefix(h.path, "/")
+	if !strings.Contains(request.URL.Path, trimmedPath) {
 		errors.LogInfo(context.Background(), "failed to validate path, request:", request.URL.Path, ", config:", h.path)
 		writer.WriteHeader(http.StatusNotFound)
 		return
@@ -72,7 +75,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(request.Header, trustedXFF, remoteAddr)
 
-	h.ln.addConn(NewConnection(conn, remoteAddr, extraReader, h.ln.config.HeartbeatPeriod))
+	wsConn := NewConnection(conn, remoteAddr, extraReader, h.ln.config.HeartbeatPeriod)
+	wsConn.connPath = request.URL.Path
+	h.ln.addConn(wsConn)
 }
 
 type Listener struct {
