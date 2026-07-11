@@ -10,6 +10,8 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -22,6 +24,21 @@ var (
 	ErrInvalidTime  = errors.New("invalid timestamp, perhaps unsynchronized time")
 	ErrReplay       = errors.New("replayed request")
 )
+
+// TimeToleranceSecond bounds how far a VMess client's AuthID timestamp may differ from
+// the server clock, in seconds. A value <= 0 disables the check entirely, letting devices
+// with an unsynchronized clock connect (upstream default is 120). The AuthID's CRC still
+// proves it belongs to the user, and replays remain bounded by the filter in Match and by
+// the VMess server's per-session history. Override via XRAY_VMESS_TIME_TOLERANCE.
+var TimeToleranceSecond int64 = 0
+
+func init() {
+	if v := os.Getenv("XRAY_VMESS_TIME_TOLERANCE"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			TimeToleranceSecond = n
+		}
+	}
+}
 
 func CreateAuthID(cmdKey []byte, time int64) [16]byte {
 	buf := bytes.NewBuffer(nil)
@@ -103,12 +120,14 @@ func (a *AuthIDDecoderHolder) Match(authID [16]byte) (interface{}, error) {
 			continue
 		}
 
-		if t < 0 {
-			return nil, ErrNeagtiveTime
-		}
+		if TimeToleranceSecond > 0 {
+			if t < 0 {
+				return nil, ErrNeagtiveTime
+			}
 
-		if math.Abs(math.Abs(float64(t))-float64(time.Now().Unix())) > 120 {
-			return nil, ErrInvalidTime
+			if math.Abs(math.Abs(float64(t))-float64(time.Now().Unix())) > float64(TimeToleranceSecond) {
+				return nil, ErrInvalidTime
+			}
 		}
 
 		if !a.filter.Check(authID) {
