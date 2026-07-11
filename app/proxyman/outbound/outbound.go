@@ -3,6 +3,7 @@ package outbound
 import (
 	"context"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -21,6 +22,7 @@ type Manager struct {
 	untaggedHandlers []outbound.Handler
 	running          bool
 	tagsCache        *sync.Map
+	selectCache      *sync.Map
 }
 
 // New creates a new Manager.
@@ -28,6 +30,7 @@ func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error)
 	m := &Manager{
 		taggedHandler: make(map[string]outbound.Handler),
 		tagsCache:     &sync.Map{},
+		selectCache:   &sync.Map{},
 	}
 	return m, nil
 }
@@ -105,6 +108,7 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 	defer m.access.Unlock()
 
 	m.tagsCache = &sync.Map{}
+	m.selectCache = &sync.Map{}
 
 	if m.defaultHandler == nil {
 		m.defaultHandler = handler
@@ -136,6 +140,7 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	defer m.access.Unlock()
 
 	m.tagsCache = &sync.Map{}
+	m.selectCache = &sync.Map{}
 
 	delete(m.taggedHandler, tag)
 	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
@@ -185,6 +190,47 @@ func (m *Manager) Select(selectors []string) []string {
 	m.tagsCache.Store(key, tags)
 
 	return tags
+}
+
+// SelectOutboundByNameFilterAndUUID picks one outbound handler among those whose tag
+// contains outboundName (case-insensitive), deterministically by uuid: the last 3 hex
+// digits of uuid modulo the number of candidates (sorted by tag). This keeps a given
+// user stuck to the same outbound for a given filter, spreading users across matches.
+// The result is memoized; the cache is reset whenever handlers are added or removed.
+func (m *Manager) SelectOutboundByNameFilterAndUUID(outboundName string, uuid string) (outbound.Handler, error) {
+	if len(uuid) < 3 {
+		return nil, errors.New("UUID is too short: " + uuid)
+	}
+
+	cacheKey := outboundName + "|" + uuid
+	if h, ok := m.selectCache.Load(cacheKey); ok {
+		return h.(outbound.Handler), nil
+	}
+
+	m.access.RLock()
+	defer m.access.RUnlock()
+
+	filter := strings.ToLower(outboundName)
+	var matchedTags []string
+	for tag := range m.taggedHandler {
+		if strings.Contains(strings.ToLower(tag), filter) {
+			matchedTags = append(matchedTags, tag)
+		}
+	}
+	if len(matchedTags) == 0 {
+		return nil, errors.New("no outbound found for outbound name: " + outboundName)
+	}
+	sort.Strings(matchedTags)
+
+	lastThreeHex := uuid[len(uuid)-3:]
+	selector, err := strconv.ParseInt(lastThreeHex, 16, 64)
+	if err != nil {
+		return nil, errors.New("invalid UUID suffix: " + lastThreeHex).Base(err)
+	}
+
+	selected := m.taggedHandler[matchedTags[int(selector)%len(matchedTags)]]
+	m.selectCache.Store(cacheKey, selected)
+	return selected, nil
 }
 
 func init() {
