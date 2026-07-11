@@ -21,18 +21,23 @@ const (
 )
 
 type AccessMessage struct {
-	From   interface{}
-	To     interface{}
-	Status AccessStatus
-	Reason interface{}
-	Email  string
-	Detour string
+	From    interface{}
+	OurInfo string
+	To      interface{}
+	Status  AccessStatus
+	Reason  interface{}
+	Email   string
+	Detour  string
 }
 
 func (m *AccessMessage) String() string {
 	builder := strings.Builder{}
 	builder.WriteString("from")
 	builder.WriteByte(' ')
+	if len(m.OurInfo) > 0 {
+		builder.WriteString(m.OurInfo)
+		builder.WriteByte(' ')
+	}
 	builder.WriteString(serial.ToString(m.From))
 	builder.WriteByte(' ')
 	builder.WriteString(string(m.Status))

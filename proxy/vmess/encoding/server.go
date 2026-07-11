@@ -145,7 +145,41 @@ func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*pr
 		buffer.Release()
 	}()
 
-	if _, err := buffer.ReadFullFrom(reader, protocol.IDBytesLen); err != nil {
+	// Optional IP-embedder prefix: a stream may begin with 'x' <info> "xxx" before the
+	// 16-byte AuthID; <info> is surfaced in the access log as OurInfo. If the first byte
+	// isn't 'x', or no "xxx" delimiter appears within ourInfoMaxLen bytes, the bytes are
+	// parsed as a normal AuthID, so standard VMess connections are never affected.
+	const (
+		ourInfoDelim  = "xxx"
+		ourInfoMaxLen = 128
+	)
+	ourInfoStr := "x.x.x.x:x"
+	if _, err := buffer.ReadFullFrom(reader, 1); err != nil {
+		return nil, errors.New("failed to read request header").Base(err)
+	}
+	if buffer.Byte(0) == 'x' {
+		for buffer.Len() < ourInfoMaxLen {
+			if _, err := buffer.ReadFullFrom(reader, 1); err != nil {
+				return nil, errors.New("failed to read request header").Base(err)
+			}
+			if buffer.Len() > int32(len(ourInfoDelim)) && bytes.HasSuffix(buffer.Bytes(), []byte(ourInfoDelim)) {
+				ourInfoStr = string(buffer.BytesRange(1, buffer.Len()-int32(len(ourInfoDelim))))
+				buffer.Clear()
+				break
+			}
+		}
+		if buffer.Len() != 0 {
+			// No delimiter within bound (e.g. a normal AuthID that happens to start with
+			// 'x'): put the consumed bytes back and read the AuthID normally.
+			reader = io.MultiReader(bytes.NewReader(append([]byte{}, buffer.Bytes()...)), reader)
+			buffer.Clear()
+		}
+	}
+	if buffer.Len() == 0 {
+		if _, err := buffer.ReadFullFrom(reader, protocol.IDBytesLen); err != nil {
+			return nil, errors.New("failed to read request header").Base(err)
+		}
+	} else if _, err := buffer.ReadFullFrom(reader, protocol.IDBytesLen-1); err != nil {
 		return nil, errors.New("failed to read request header").Base(err)
 	}
 
@@ -185,6 +219,7 @@ func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*pr
 	request := &protocol.RequestHeader{
 		User:    user,
 		Version: buffer.Byte(0),
+		OurInfo: ourInfoStr,
 	}
 
 	copy(s.requestBodyIV[:], buffer.BytesRange(1, 17))   // 16 bytes

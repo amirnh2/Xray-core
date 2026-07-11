@@ -254,11 +254,12 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	if request.Command != protocol.RequestCommandMux {
 		ctx = log.ContextWithAccessMessage(ctx, &log.AccessMessage{
-			From:   connection.RemoteAddr(),
-			To:     request.Destination(),
-			Status: log.AccessAccepted,
-			Reason: "",
-			Email:  request.User.Email,
+			From:    connection.RemoteAddr(),
+			OurInfo: request.OurInfo,
+			To:      request.Destination(),
+			Status:  log.AccessAccepted,
+			Reason:  "",
+			Email:   request.User.Email,
 		})
 	}
 

@@ -58,6 +58,8 @@ func TestRequestSerialization(t *testing.T) {
 	actualRequest, err := server.DecodeRequestHeader(buffer, false)
 	common.Must(err)
 
+	// DecodeRequestHeader always populates OurInfo (placeholder when no embedder prefix).
+	expectedRequest.OurInfo = "x.x.x.x:x"
 	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{})); r != "" {
 		t.Error(r)
 	}
@@ -147,6 +149,8 @@ func TestMuxRequest(t *testing.T) {
 	actualRequest, err := server.DecodeRequestHeader(buffer, false)
 	common.Must(err)
 
+	// DecodeRequestHeader always populates OurInfo (placeholder when no embedder prefix).
+	expectedRequest.OurInfo = "x.x.x.x:x"
 	if r := cmp.Diff(actualRequest, expectedRequest, cmp.AllowUnexported(protocol.ID{})); r != "" {
 		t.Error(r)
 	}
