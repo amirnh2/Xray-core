@@ -21,12 +21,20 @@ type connection struct {
 	reader     io.Reader
 	remoteAddr net.Addr
 	connPath   string
+	connHost   string
 }
 
 // ConnPath returns the HTTP request path this WebSocket connection was established on.
 // Used for path-based outbound selection (see app/dispatcher pixelated routing).
 func (c *connection) ConnPath() string {
 	return c.connPath
+}
+
+// ConnHost returns the HTTP Host header this WebSocket connection was established with.
+// Used to offset the per-country outbound selection so a user's different config
+// domains land on different outbounds (see app/dispatcher pixelated routing).
+func (c *connection) ConnHost() string {
+	return c.connHost
 }
 
 func NewConnection(conn *websocket.Conn, remoteAddr net.Addr, extraReader io.Reader, heartbeatPeriod uint32) *connection {

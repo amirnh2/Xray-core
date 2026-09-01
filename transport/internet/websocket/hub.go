@@ -77,6 +77,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 
 	wsConn := NewConnection(conn, remoteAddr, extraReader, h.ln.config.HeartbeatPeriod)
 	wsConn.connPath = request.URL.Path
+	wsConn.connHost = request.Host
 	h.ln.addConn(wsConn)
 }
 

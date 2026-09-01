@@ -463,8 +463,43 @@ func connPathFromContext(ctx context.Context) string {
 	return ""
 }
 
+// connHostFromContext reads the inbound connection's Host header, if the transport
+// exposes one (currently WebSocket via connection.ConnHost()), normalized so the
+// same domain always yields the same string: lowercased, trailing :port stripped.
+func connHostFromContext(ctx context.Context) string {
+	inbound := session.InboundFromContext(ctx)
+	if inbound == nil || inbound.Conn == nil {
+		return ""
+	}
+	if ch, ok := stat.TryUnwrapStatsConn(inbound.Conn).(interface{ ConnHost() string }); ok {
+		return normalizeConnHost(ch.ConnHost())
+	}
+	return ""
+}
+
+func normalizeConnHost(h string) string {
+	h = strings.TrimSpace(strings.ToLower(h))
+	if i := strings.LastIndex(h, ":"); i != -1 && i+1 < len(h) {
+		allDigits := true
+		for _, c := range h[i+1:] {
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			h = h[:i]
+		}
+	}
+	return h
+}
+
 type outboundSelectorByNameAndUUID interface {
 	SelectOutboundByNameFilterAndUUID(outboundName string, uuid string) (outbound.Handler, error)
+}
+
+type outboundSelectorByNameUUIDAndHost interface {
+	SelectOutboundByNameFilterUUIDAndHost(outboundName string, uuid string, host string) (outbound.Handler, error)
 }
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
@@ -484,7 +519,16 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		if am := log.AccessMessageFromContext(ctx); am != nil {
 			userUUID = strings.Split(am.Email, "@")[0]
 		}
-		if selector, ok := d.ohm.(outboundSelectorByNameAndUUID); ok {
+		if selector, ok := d.ohm.(outboundSelectorByNameUUIDAndHost); ok {
+			if h, err := selector.SelectOutboundByNameFilterUUIDAndHost(country, userUUID, connHostFromContext(ctx)); err == nil {
+				handler = h
+			} else {
+				errors.LogInfoInner(ctx, err, "pixelated detour [", country, "] failed for [", destination, "]")
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+		} else if selector, ok := d.ohm.(outboundSelectorByNameAndUUID); ok {
 			if h, err := selector.SelectOutboundByNameFilterAndUUID(country, userUUID); err == nil {
 				handler = h
 			} else {

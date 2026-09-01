@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
@@ -23,6 +24,7 @@ type Manager struct {
 	running          bool
 	tagsCache        *sync.Map
 	selectCache      *sync.Map
+	hostRanks        *hostRankRegistry
 }
 
 // New creates a new Manager.
@@ -31,8 +33,78 @@ func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error)
 		taggedHandler: make(map[string]outbound.Handler),
 		tagsCache:     &sync.Map{},
 		selectCache:   &sync.Map{},
+		hostRanks:     newHostRankRegistry(),
 	}
 	return m, nil
+}
+
+// hostRankWarmupPeriod is how long the seen-hosts set must stay unchanged before
+// ranks are used. Until then host-aware selection falls back to uuid-only.
+const hostRankWarmupPeriod = 60 * time.Second
+
+// hostRankRegistry learns the config hostnames from live traffic and gives each one
+// a stable index by alphabetical order. Under production load every worker sees all
+// config domains within seconds, so after warm-up the sorted set — and therefore
+// every rank — is identical on every worker with no coordination. Insert-only:
+// entries are never expired (restart the fleet's xray after retiring a domain).
+// Hosts are only ever registered from authenticated pixelated-country connections,
+// so probes and scanners never enter the set.
+type hostRankRegistry struct {
+	mu         sync.RWMutex
+	hosts      map[string]struct{}
+	ranks      map[string]int
+	lastChange time.Time
+	generation uint64
+}
+
+func newHostRankRegistry() *hostRankRegistry {
+	return &hostRankRegistry{
+		hosts: make(map[string]struct{}),
+		ranks: make(map[string]int),
+	}
+}
+
+// Register records a seen hostname. Re-sorting on insert re-ranks existing hosts,
+// and lastChange resets the warm-up so all workers flip to the new ranks together.
+func (r *hostRankRegistry) Register(host string) {
+	if host == "" {
+		return
+	}
+	r.mu.RLock()
+	_, found := r.hosts[host]
+	r.mu.RUnlock()
+	if found {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, found := r.hosts[host]; found {
+		return
+	}
+	r.hosts[host] = struct{}{}
+	sorted := make([]string, 0, len(r.hosts))
+	for h := range r.hosts {
+		sorted = append(sorted, h)
+	}
+	sort.Strings(sorted)
+	r.ranks = make(map[string]int, len(sorted))
+	for i, h := range sorted {
+		r.ranks[h] = i
+	}
+	r.lastChange = time.Now()
+	r.generation++
+}
+
+// Rank returns the host's alphabetical index once the seen-set has been stable for
+// the warm-up period. ok is false during warm-up or for unknown/empty hosts.
+func (r *hostRankRegistry) Rank(host string) (rank int, generation uint64, ok bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if host == "" || r.lastChange.IsZero() || time.Since(r.lastChange) < hostRankWarmupPeriod {
+		return 0, r.generation, false
+	}
+	rank, found := r.ranks[host]
+	return rank, r.generation, found
 }
 
 // Type implements common.HasType.
@@ -230,6 +302,65 @@ func (m *Manager) SelectOutboundByNameFilterAndUUID(outboundName string, uuid st
 
 	selected := m.taggedHandler[matchedTags[int(selector)%len(matchedTags)]]
 	m.selectCache.Store(cacheKey, selected)
+	return selected, nil
+}
+
+// SelectOutboundByNameFilterUUIDAndHost is SelectOutboundByNameFilterAndUUID with the
+// pick offset by the connection hostname's rank in the seen-hosts registry, so one
+// user's different config domains land on different outbounds:
+//
+//	index = (last-3-hex-of-uuid + rank(host)) % len(candidates)
+//
+// While the registry is warming up, or when host is empty or unknown, rank is 0 and
+// the result matches the legacy uuid-only selection exactly. Results are memoized in
+// selectCache (reset on Add/RemoveHandler); ranked entries are additionally keyed by
+// the registry generation so they die whenever the seen-set — and thus any rank —
+// changes. Warm-up selections are not cached.
+func (m *Manager) SelectOutboundByNameFilterUUIDAndHost(outboundName string, uuid string, host string) (outbound.Handler, error) {
+	if len(uuid) < 3 {
+		return nil, errors.New("UUID is too short: " + uuid)
+	}
+
+	m.hostRanks.Register(host)
+	rank, generation, rankOK := m.hostRanks.Rank(host)
+
+	cacheKey := ""
+	if rankOK {
+		cacheKey = outboundName + "|" + uuid + "|" + host + "|" + strconv.FormatUint(generation, 10)
+	} else if host == "" {
+		cacheKey = outboundName + "|" + uuid + "|"
+	}
+	if cacheKey != "" {
+		if h, ok := m.selectCache.Load(cacheKey); ok {
+			return h.(outbound.Handler), nil
+		}
+	}
+
+	m.access.RLock()
+	defer m.access.RUnlock()
+
+	filter := strings.ToLower(outboundName)
+	var matchedTags []string
+	for tag := range m.taggedHandler {
+		if strings.Contains(strings.ToLower(tag), filter) {
+			matchedTags = append(matchedTags, tag)
+		}
+	}
+	if len(matchedTags) == 0 {
+		return nil, errors.New("no outbound found for outbound name: " + outboundName)
+	}
+	sort.Strings(matchedTags)
+
+	lastThreeHex := uuid[len(uuid)-3:]
+	selector, err := strconv.ParseInt(lastThreeHex, 16, 64)
+	if err != nil {
+		return nil, errors.New("invalid UUID suffix: " + lastThreeHex).Base(err)
+	}
+
+	selected := m.taggedHandler[matchedTags[(int(selector)+rank)%len(matchedTags)]]
+	if cacheKey != "" {
+		m.selectCache.Store(cacheKey, selected)
+	}
 	return selected, nil
 }
 
