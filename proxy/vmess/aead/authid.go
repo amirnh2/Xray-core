@@ -74,13 +74,19 @@ func NewAuthIDDecoder(cmdKey []byte) *AuthIDDecoder {
 
 func (aidd *AuthIDDecoder) Decode(data [16]byte) (int64, uint32, int32, []byte) {
 	aidd.s.Decrypt(data[:], data[:])
-	var t int64
-	var zero uint32
-	var rand int32
-	reader := bytes.NewReader(data[:])
-	common.Must(binary.Read(reader, binary.BigEndian, &t))
-	common.Must(binary.Read(reader, binary.BigEndian, &rand))
-	common.Must(binary.Read(reader, binary.BigEndian, &zero))
+	// Layout of the decrypted block: int64 time | int32 rand | uint32 crc, all big-endian.
+	// Read the three fields directly: Match calls Decode once per user per handshake, and
+	// the reflection-based binary.Read below was a large share of that cost. Same values.
+	// var t int64
+	// var zero uint32
+	// var rand int32
+	// reader := bytes.NewReader(data[:])
+	// common.Must(binary.Read(reader, binary.BigEndian, &t))
+	// common.Must(binary.Read(reader, binary.BigEndian, &rand))
+	// common.Must(binary.Read(reader, binary.BigEndian, &zero))
+	t := int64(binary.BigEndian.Uint64(data[0:8]))
+	rand := int32(binary.BigEndian.Uint32(data[8:12]))
+	zero := binary.BigEndian.Uint32(data[12:16])
 	return t, zero, rand, data[:]
 }
 

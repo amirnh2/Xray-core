@@ -6,6 +6,7 @@ import (
 	"hash/crc64"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
@@ -20,6 +21,10 @@ type TimedUserValidator struct {
 
 	behaviorSeed  uint64
 	behaviorFused bool
+	// fusedSeed is behaviorSeed published once it is frozen (behaviorFused == true) and
+	// non-zero. From then on behaviorSeed never changes, so GetBehaviorSeed can return this
+	// without the exclusive lock. Zero means "not published yet".
+	fusedSeed atomic.Uint64
 
 	aeadDecoderHolder *aead.AuthIDDecoderHolder
 }
@@ -112,6 +117,13 @@ func (v *TimedUserValidator) Remove(email string) bool {
 }
 
 func (v *TimedUserValidator) GetBehaviorSeed() uint64 {
+	// Fast path: this runs once per incoming connection. Taking the exclusive lock here
+	// made every handshake queue behind the in-flight user scans in GetAEAD (a waiting
+	// writer also blocks new readers), which serialized handshakes on large user lists.
+	if seed := v.fusedSeed.Load(); seed != 0 {
+		return seed
+	}
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -119,6 +131,7 @@ func (v *TimedUserValidator) GetBehaviorSeed() uint64 {
 	if v.behaviorSeed == 0 {
 		v.behaviorSeed = dice.RollUint64()
 	}
+	v.fusedSeed.Store(v.behaviorSeed)
 	return v.behaviorSeed
 }
 
