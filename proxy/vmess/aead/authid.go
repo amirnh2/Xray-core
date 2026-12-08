@@ -91,12 +91,19 @@ func (aidd *AuthIDDecoder) Decode(data [16]byte) (int64, uint32, int32, []byte) 
 }
 
 func NewAuthIDDecoderHolder() *AuthIDDecoderHolder {
-	return &AuthIDDecoderHolder{make(map[string]*AuthIDDecoderItem), antireplay.NewMapFilter[[16]byte](120)}
+	// return &AuthIDDecoderHolder{make(map[string]*AuthIDDecoderItem), antireplay.NewMapFilter[[16]byte](120)}
+	return &AuthIDDecoderHolder{
+		decoders: make(map[string]*AuthIDDecoderItem),
+		filter:   antireplay.NewMapFilter[[16]byte](120),
+	}
 }
 
 type AuthIDDecoderHolder struct {
 	decoders map[string]*AuthIDDecoderItem
 	filter   *antireplay.ReplayFilter[[16]byte]
+	// recent holds the users that matched recently; Match tries them before the full scan.
+	// See authid_recent.go.
+	recent recentUsers
 }
 
 type AuthIDDecoderItem struct {
@@ -112,35 +119,80 @@ func NewAuthIDDecoderItem(key [16]byte, ticket interface{}) *AuthIDDecoderItem {
 }
 
 func (a *AuthIDDecoderHolder) AddUser(key [16]byte, ticket interface{}) {
+	// Re-adding a key replaces its item: forget the old one so the recent list can never
+	// hand out a stale ticket.
+	a.recent.drop(a.decoders[string(key[:])])
 	a.decoders[string(key[:])] = NewAuthIDDecoderItem(key, ticket)
 }
 
 func (a *AuthIDDecoderHolder) RemoveUser(key [16]byte) {
+	// A removed user must stop matching immediately, including through the recent list.
+	a.recent.drop(a.decoders[string(key[:])])
 	delete(a.decoders, string(key[:]))
 }
 
+// matchItem runs the per-user check that used to be the body of the loop in Match.
+// matched is false when authID does not belong to this user (keep looking); when it is
+// true, ticket/err are the final answer for this authID.
+func (a *AuthIDDecoderHolder) matchItem(v *AuthIDDecoderItem, authID [16]byte) (ticket interface{}, err error, matched bool) {
+	t, z, _, d := v.dec.Decode(authID)
+	if z != crc32.ChecksumIEEE(d[:12]) {
+		return nil, nil, false
+	}
+
+	if TimeToleranceSecond > 0 {
+		if t < 0 {
+			return nil, ErrNeagtiveTime, true
+		}
+
+		if math.Abs(math.Abs(float64(t))-float64(time.Now().Unix())) > float64(TimeToleranceSecond) {
+			return nil, ErrInvalidTime, true
+		}
+	}
+
+	if !a.filter.Check(authID) {
+		return nil, ErrReplay, true
+	}
+
+	return v.ticket, nil, true
+}
+
 func (a *AuthIDDecoderHolder) Match(authID [16]byte) (interface{}, error) {
+	// Users that matched recently first: on a large user list this is nearly every
+	// connection, and it avoids walking all users.
+	for _, v := range a.recent.load() {
+		if ticket, err, matched := a.matchItem(v, authID); matched {
+			return ticket, err
+		}
+	}
+
 	for _, v := range a.decoders {
-		t, z, _, d := v.dec.Decode(authID)
-		if z != crc32.ChecksumIEEE(d[:12]) {
-			continue
-		}
-
-		if TimeToleranceSecond > 0 {
-			if t < 0 {
-				return nil, ErrNeagtiveTime
+		// t, z, _, d := v.dec.Decode(authID)
+		// if z != crc32.ChecksumIEEE(d[:12]) {
+		// 	continue
+		// }
+		//
+		// if TimeToleranceSecond > 0 {
+		// 	if t < 0 {
+		// 		return nil, ErrNeagtiveTime
+		// 	}
+		//
+		// 	if math.Abs(math.Abs(float64(t))-float64(time.Now().Unix())) > float64(TimeToleranceSecond) {
+		// 		return nil, ErrInvalidTime
+		// 	}
+		// }
+		//
+		// if !a.filter.Check(authID) {
+		// 	return nil, ErrReplay
+		// }
+		//
+		// return v.ticket, nil
+		if ticket, err, matched := a.matchItem(v, authID); matched {
+			if err == nil {
+				a.recent.add(v)
 			}
-
-			if math.Abs(math.Abs(float64(t))-float64(time.Now().Unix())) > float64(TimeToleranceSecond) {
-				return nil, ErrInvalidTime
-			}
+			return ticket, err
 		}
-
-		if !a.filter.Check(authID) {
-			return nil, ErrReplay
-		}
-
-		return v.ticket, nil
 	}
 	return nil, ErrNotFound
 }
